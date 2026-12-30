@@ -1,0 +1,162 @@
+namespace docx
+
+pub fn usage() -> str {
+    "docx 0.1.0 -- read and write .docx in pure Blood (Blood 0.0.28)\nusage: docx docx2md FILE.docx [OUT.md]   convert to Markdown (stdout if no OUT)\n       docx md2docx IN.md OUT.docx      convert Markdown to .docx\n       docx info FILE.docx              counts, title, creator\n       docx --help / --version\nMarkdown subset: #/##/### headings, **bold**, *italic*, <u>underline</u>,\n[text](url) links, - bullets, 1. numbered lists, | pipe | tables |.\n"
+}
+
+pub fn fail_msg(msg: str) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln("docx: ${msg}")
+    std.os.exit(1u8)
+}
+
+pub fn load_doc(path: str) -> Doc needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let raw = try std.sys.Fs.read(path)
+    if raw.is_err() {
+        fail_msg("cannot read ${path}")
+    }
+    let data = raw.ok() ?? []
+    let parsed = try read_docx(data)
+    if parsed.is_err() {
+        fail_msg("${path} is not a readable .docx (no word/document.xml?)")
+    }
+    parsed.ok() ?? Doc { blocks: [], title: "", creator: "" }
+}
+
+pub fn cmd_info(path: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let doc = load_doc(path)
+    let paras: u64 = 0u64
+    let headings: u64 = 0u64
+    let tables: u64 = 0u64
+    let runs: u64 = 0u64
+    let links: u64 = 0u64
+    let words: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < doc.blocks.len() {
+        let block = doc.blocks[bi]
+        if block.kind == 1u64 {
+            tables += 1u64
+            let ri: u64 = 0u64
+            while ri < block.rows.len() {
+                let ci: u64 = 0u64
+                while ci < block.rows[ri].len() {
+                    words += block.rows[ri][ci].split(" ").len()
+                    ci += 1u64
+                }
+                ri += 1u64
+            }
+        } else {
+            paras += 1u64
+            if block.para.style.len() > 0u64 { headings += 1u64 }
+            runs += block.para.runs.len()
+            let text = para_text(block.para)
+            if text.trim().len() > 0u64 {
+                words += text.trim().split(" ").len()
+            }
+            let i: u64 = 0u64
+            while i < block.para.runs.len() {
+                if block.para.runs[i].link.len() > 0u64 { links += 1u64 }
+                i += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    let out = "file: ${path}\n"
+    if doc.title.len() > 0u64 { out.push("title: ${doc.title}\n") }
+    if doc.creator.len() > 0u64 { out.push("creator: ${doc.creator}\n") }
+    out.push("paragraphs: ${paras}\nheadings: ${headings}\ntables: ${tables}\nruns: ${runs}\nlinks: ${links}\nwords: ${words}\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            std.sys.Stdio.eprintln(usage())
+            std.os.exit(2u8)
+        }
+        let cmd = args[0].clone()
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            std.sys.Stdio.write_out(usage())?
+            return
+        }
+        if cmd == "--version" || cmd == "-V" {
+            std.sys.Stdio.write_out("docx 0.1.0 (Blood 0.0.28)\n")?
+            return
+        }
+        if cmd == "docx2md" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: docx docx2md FILE.docx [OUT.md]")
+                std.os.exit(2u8)
+            }
+            let doc = load_doc(args[1])
+            let md = to_markdown(doc)
+            if args.len() > 2u64 {
+                let w = try std.sys.write_text(args[2], md)
+                if w.is_err() { fail_msg("cannot write ${args[2]}") }
+            } else {
+                std.sys.Stdio.write_out(md)?
+            }
+            return
+        }
+        if cmd == "md2docx" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("usage: docx md2docx IN.md OUT.docx")
+                std.os.exit(2u8)
+            }
+            let loaded: Option<str> = try std.sys.Fs.read_text(args[1])
+            if loaded.is_none() { fail_msg("cannot read ${args[1]}") }
+            let doc = from_markdown(loaded ?? "")
+            let bytes = write_docx(doc)
+            let w = try std.sys.Fs.write(args[2], bytes)
+            if w.is_err() { fail_msg("cannot write ${args[2]}") }
+            return
+        }
+        if cmd == "info" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: docx info FILE.docx")
+                std.os.exit(2u8)
+            }
+            cmd_info(args[1])?
+            return
+        }
+        std.sys.Stdio.eprintln("docx: unknown command ${cmd}\n${usage()}")
+        std.os.exit(2u8)
+    }
+}
+
+test "markdown round trip through docx bytes" {
+    let md = "# Title\n\nHello **bold** and *italic* and <u>under</u> and [site](https://blood-lang.org/).\n\n- one\n- two\n\n1. first\n2. second\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n"
+    let doc = from_markdown(md)
+    let bytes = write_docx(doc)
+    assert bytes.len() > 100u64
+    let back = try read_docx(bytes)
+    assert back.is_ok()
+    let doc2 = back.ok() ?? Doc { blocks: [], title: "", creator: "" }
+    let md2 = to_markdown(doc2)
+    assert md2.contains("# Title")
+    assert md2.contains("**bold**")
+    assert md2.contains("*italic*")
+    assert md2.contains("<u>under</u>")
+    assert md2.contains("[site](https://blood-lang.org/)")
+    assert md2.contains("- one")
+    assert md2.contains("1. first")
+    assert md2.contains("2. second")
+    assert md2.contains("| alpha | 1 |")
+}
+
+test "headings 1-3 and inline parse" {
+    let doc = from_markdown("# A\n\n## B\n\n### C\n\nplain **b *bi* b** end\n")
+    assert doc.blocks.len() == 4u64
+    assert doc.blocks[0].para.style == "Heading1"
+    assert doc.blocks[1].para.style == "Heading2"
+    assert doc.blocks[2].para.style == "Heading3"
+    let md = to_markdown(doc)
+    assert md.contains("## B")
+    assert md.contains("### C")
+}
+
+test "rejects non-docx bytes" {
+    let junk: [u8] = "not a zip at all"
+    let r = try read_docx(junk.to_vec())
+    assert r.is_err()
+}

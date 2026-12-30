@@ -1,0 +1,889 @@
+namespace docx
+
+// docx.blood: read and write .docx (OOXML) in pure Blood, on the
+// official pkg/zip and pkg/xml packages. Paragraphs, runs
+// (bold/italic/underline), Heading 1-3, bullet/numbered lists,
+// tables and hyperlinks. No images, headers/footers or sections yet.
+
+pub struct Run {
+    text: str,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    link: str,
+}
+
+pub struct Para {
+    style: str,
+    list: u64,
+    runs: Vec<Run>,
+}
+
+pub struct Block {
+    kind: u64,
+    para: Para,
+    rows: Vec<Vec<str>>,
+}
+
+pub struct Doc {
+    blocks: Vec<Block>,
+    title: str,
+    creator: str,
+}
+
+pub fn empty_para() -> Para {
+    Para { style: "", list: 0u64, runs: [] }
+}
+
+pub fn plain_run(text: str) -> Run {
+    Run { text: text.clone(), bold: false, italic: false, underline: false, link: "" }
+}
+
+pub fn para_block(p: Para) -> Block {
+    Block { kind: 0u64, para: p.clone(), rows: [] }
+}
+
+pub fn table_block(rows: Vec<Vec<str>>) -> Block {
+    Block { kind: 1u64, para: empty_para(), rows: rows.clone() }
+}
+
+pub fn lookup(keys: Vec<str>, vals: Vec<str>, key: str) -> str {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key { return vals[i].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(b + 32u8)
+            let r = try buf.to_str()
+            out.push(r.ok() ?? "")
+        } else {
+            out.push(s[i..i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn esc(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    xml.escape_text(mut buf, s)
+    let r = try buf.to_str()
+    r.ok() ?? ""
+}
+
+pub fn esc_attr(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    xml.escape_attr(mut buf, s)
+    let r = try buf.to_str()
+    r.ok() ?? ""
+}
+
+// ---------- reading ----------
+
+pub struct Maps {
+    style_keys: Vec<str>,
+    style_vals: Vec<str>,
+    rel_keys: Vec<str>,
+    rel_vals: Vec<str>,
+    num_keys: Vec<str>,
+    num_vals: Vec<str>,
+    style_num_keys: Vec<str>,
+    style_num_vals: Vec<str>,
+}
+
+pub fn scan_each(data: Vec<u8>) -> Vec<str> {
+    // Flatten an XML part into "kind|local|val|r:id|text" records so
+    // the state machines below stay simple. kind: S start, E end,
+    // X empty, T text. Attribute values needed by docx parts are
+    // w:val, r:id, w:styleId, Id, Target, w:numId, w:abstractNumId;
+    // they are packed into the val field as name=value; pairs.
+    let out: Vec<str> = []
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let done = false
+    while !done {
+        let step = try s.next()
+        if step.is_err() { return out }
+        let st = step.ok() ?? xml.Step.Eof
+        if st is .Eof {
+            done = true
+        } else if st is .NeedMore {
+            done = true
+        } else if st is .Token { token } {
+            let buf = s.buffer()
+            let name = xml.decode(token.local(buf))
+            if token.kind is .Text {
+                let text = xml.decode(token.content(buf))
+                if text.len() > 0u64 { out.push("T||${text}") }
+            } else if token.kind is .Cdata {
+                let r = try std.text.from_utf8_slice(token.content(buf))
+                let text = r.ok() ?? ""
+                if text.len() > 0u64 { out.push("T||${text}") }
+            } else {
+                let kind = if token.kind is .StartTag { "S" } else if token.kind is .EndTag { "E" } else { "X" }
+                let attrs = ""
+                let names: Vec<str> = []
+                names.push("val"); names.push("styleId"); names.push("Id")
+                names.push("Target"); names.push("numId"); names.push("abstractNumId")
+                names.push("type"); names.push("anchor")
+                let ai: u64 = 0u64
+                while ai < names.len() {
+                    let a = token.attr(buf, names[ai])
+                    if a is .Some(attr) {
+                        attrs.push("${names[ai]}=${attr.value(buf)};")
+                    }
+                    ai += 1u64
+                }
+                let rid = token.attr_qualified(buf, "r:id")
+                if rid is .Some(attr) {
+                    attrs.push("rid=${attr.value(buf)};")
+                }
+                if token.kind is .StartTag || token.kind is .EndTag || token.kind is .EmptyTag {
+                    out.push("${kind}|${name}|${attrs}")
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn rec_kind(rec: str) -> str { rec[0..1].clone() }
+
+pub fn rec_name(rec: str) -> str {
+    let parts = rec.split("|")
+    if parts.len() > 1u64 { parts[1].clone() } else { "" }
+}
+
+pub fn rec_rest(rec: str) -> str {
+    // Everything after the second '|', rejoined (text may contain |).
+    let first = try rec.find("|")
+    let at = first.ok() ?? 0u64
+    let second = try rec.find_from("|", at + 1u64)
+    let at2 = second.ok() ?? rec.len()
+    if at2 + 1u64 <= rec.len() { rec[at2 + 1u64..rec.len()].clone() } else { "" }
+}
+
+pub fn attr_of(rec: str, name: str) -> str {
+    let rest = rec_rest(rec)
+    let pairs = rest.split(";")
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let p = pairs[i].clone()
+        if p.starts_with("${name}=") {
+            return p[name.len() + 1u64..p.len()].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn parse_styles(data: Vec<u8>, mut m: Maps) {
+    let recs = scan_each(data)
+    let cur_id = ""
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let rec = recs[i].clone()
+        let kind = rec_kind(rec)
+        let name = rec_name(rec)
+        if kind == "S" && name == "style" {
+            cur_id = attr_of(rec, "styleId")
+        } else if kind == "E" && name == "style" {
+            cur_id = ""
+        } else if (kind == "S" || kind == "X") && name == "name" && cur_id.len() > 0u64 {
+            m.style_keys.push(cur_id.clone())
+            m.style_vals.push(attr_of(rec, "val"))
+        } else if (kind == "S" || kind == "X") && name == "numId" && cur_id.len() > 0u64 {
+            // List styles (python-docx List Bullet/Number) carry
+            // numPr in the style, not in each paragraph.
+            m.style_num_keys.push(cur_id.clone())
+            m.style_num_vals.push(attr_of(rec, "val"))
+        }
+        i += 1u64
+    }
+}
+
+pub fn parse_rels(data: Vec<u8>, mut m: Maps) {
+    let recs = scan_each(data)
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let rec = recs[i].clone()
+        if rec_name(rec) == "Relationship" {
+            let id = attr_of(rec, "Id")
+            let target = attr_of(rec, "Target")
+            if id.len() > 0u64 && target.len() > 0u64 {
+                m.rel_keys.push(id)
+                m.rel_vals.push(target)
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn parse_numbering(data: Vec<u8>, mut m: Maps) {
+    // abstractNumId -> "bullet"/"number" from its first lvl numFmt;
+    // numId -> abstractNumId. Stored as num_keys/num_vals numId->kind.
+    let recs = scan_each(data)
+    let abs_keys: Vec<str> = []
+    let abs_vals: Vec<str> = []
+    let cur_abs = ""
+    let cur_num = ""
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let rec = recs[i].clone()
+        let kind = rec_kind(rec)
+        let name = rec_name(rec)
+        if kind == "S" && name == "abstractNum" {
+            cur_abs = attr_of(rec, "abstractNumId")
+        } else if kind == "E" && name == "abstractNum" {
+            cur_abs = ""
+        } else if (kind == "S" || kind == "X") && name == "numFmt" && cur_abs.len() > 0u64 {
+            if lookup(abs_keys, abs_vals, cur_abs).len() == 0u64 {
+                let fmt = attr_of(rec, "val")
+                abs_keys.push(cur_abs.clone())
+                abs_vals.push(if fmt == "bullet" { "bullet" } else { "number" })
+            }
+        } else if kind == "S" && name == "num" {
+            cur_num = attr_of(rec, "numId")
+        } else if kind == "E" && name == "num" {
+            cur_num = ""
+        } else if (kind == "S" || kind == "X") && name == "abstractNumId" && cur_num.len() > 0u64 {
+            let abs = attr_of(rec, "val")
+            m.num_keys.push(cur_num.clone())
+            m.num_vals.push(lookup(abs_keys, abs_vals, abs))
+        }
+        i += 1u64
+    }
+}
+
+pub fn style_heading(style_id: str, m: Maps) -> str {
+    let name = lookup(m.style_keys, m.style_vals, style_id)
+    let probe = lower(if name.len() > 0u64 { name } else { style_id.clone() })
+    let squashed = probe.replace(" ", "").replace("-", "").replace("_", "")
+    if squashed == "heading1" || squashed == "title" { return "Heading1" }
+    if squashed == "heading2" { return "Heading2" }
+    if squashed == "heading3" { return "Heading3" }
+    if squashed.starts_with("heading") && squashed.len() == 8u64 {
+        return "Heading3"
+    }
+    ""
+}
+
+pub fn parse_document(data: Vec<u8>, m: Maps) -> Doc {
+    let recs = scan_each(data)
+    let doc = Doc { blocks: [], title: "", creator: "" }
+    let para = empty_para()
+    let in_para = false
+    let in_ppr = false
+    let in_numpr = false
+    let in_rpr = false
+    let in_run = false
+    let in_t = false
+    let run = plain_run("")
+    let link = ""
+    let tbl_depth: u64 = 0u64
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = ""
+    let in_cell = false
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let rec = recs[i].clone()
+        let kind = rec_kind(rec)
+        let name = rec_name(rec)
+        if kind == "T" {
+            if in_t && in_run {
+                run.text.push(rec_rest(rec))
+            }
+        } else if kind == "S" || kind == "X" {
+            if name == "tbl" && kind == "S" {
+                tbl_depth += 1u64
+                if tbl_depth == 1u64 { rows = [] }
+            } else if name == "tr" && kind == "S" && tbl_depth == 1u64 {
+                row = []
+            } else if name == "tc" && kind == "S" && tbl_depth == 1u64 {
+                in_cell = true
+                cell = ""
+            } else if name == "p" && kind == "S" {
+                para = empty_para()
+                in_para = true
+            } else if name == "pPr" && kind == "S" {
+                in_ppr = true
+            } else if name == "numPr" && kind == "S" && in_ppr {
+                in_numpr = true
+                if para.list == 0u64 { para.list = 1u64 }
+            } else if name == "pStyle" && in_ppr {
+                para.style = style_heading(attr_of(rec, "val"), m)
+                let style_num = lookup(m.style_num_keys, m.style_num_vals, attr_of(rec, "val"))
+                if style_num.len() > 0u64 && para.list == 0u64 {
+                    let kind3 = lookup(m.num_keys, m.num_vals, style_num)
+                    para.list = if kind3 == "number" { 2u64 } else { 1u64 }
+                }
+            } else if name == "numId" && in_numpr {
+                let kind2 = lookup(m.num_keys, m.num_vals, attr_of(rec, "val"))
+                para.list = if kind2 == "number" { 2u64 } else { 1u64 }
+            } else if name == "hyperlink" && kind == "S" {
+                let rid = attr_of(rec, "rid")
+                link = lookup(m.rel_keys, m.rel_vals, rid)
+                if link.len() == 0u64 { link = attr_of(rec, "anchor") }
+            } else if name == "r" && kind == "S" {
+                run = plain_run("")
+                run.link = link.clone()
+                in_run = true
+            } else if name == "rPr" && kind == "S" && in_run {
+                in_rpr = true
+            } else if in_rpr && (name == "b" || name == "i" || name == "u") {
+                let v = lower(attr_of(rec, "val"))
+                let on = !(v == "false" || v == "0" || v == "off" || v == "none")
+                if name == "b" { run.bold = on }
+                if name == "i" { run.italic = on }
+                if name == "u" { run.underline = on }
+            } else if name == "t" && kind == "S" && in_run {
+                in_t = true
+            } else if name == "tab" && in_run {
+                run.text.push("\t")
+            } else if name == "br" && in_run {
+                run.text.push("\n")
+            }
+            if kind == "X" && name == "p" {
+                if tbl_depth == 0u64 {
+                    doc.blocks.push(para_block(empty_para()))
+                }
+            }
+        } else if kind == "E" {
+            if name == "t" {
+                in_t = false
+            } else if name == "rPr" {
+                in_rpr = false
+            } else if name == "r" && in_run {
+                in_run = false
+                if run.text.len() > 0u64 && in_para {
+                    para.runs.push(run)
+                    run = plain_run("")
+                }
+            } else if name == "hyperlink" {
+                link = ""
+            } else if name == "numPr" {
+                in_numpr = false
+            } else if name == "pPr" {
+                in_ppr = false
+            } else if name == "p" && in_para {
+                in_para = false
+                if tbl_depth > 0u64 && in_cell {
+                    let md = para_inline_md(para)
+                    if cell.len() > 0u64 && md.len() > 0u64 { cell.push(" ") }
+                    cell.push(md)
+                } else if tbl_depth == 0u64 {
+                    doc.blocks.push(para_block(para))
+                    para = empty_para()
+                }
+            } else if name == "tc" && tbl_depth == 1u64 {
+                in_cell = false
+                row.push(cell.clone())
+                cell = ""
+            } else if name == "tr" && tbl_depth == 1u64 {
+                rows.push(row)
+                row = []
+            } else if name == "tbl" {
+                if tbl_depth == 1u64 {
+                    doc.blocks.push(table_block(rows))
+                    rows = []
+                }
+                if tbl_depth > 0u64 { tbl_depth -= 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    doc
+}
+
+pub fn part_bytes(archive: zip.Archive, path: str) -> Vec<u8> {
+    let r = try zip.Archive.bytes(archive, path, zip.Options.default())
+    r.ok() ?? []
+}
+
+pub fn read_docx(data: Vec<u8>) -> Doc fails { std.Malformed } {
+    let opened = try zip.Archive.from_bytes(data)
+    if opened.is_err() { fail std.Malformed { at: 0u64 } }
+    let archive = opened.ok() ?? zip.Archive.new()
+    let document = part_bytes(archive, "word/document.xml")
+    if document.len() == 0u64 { fail std.Malformed { at: 1u64 } }
+    let m = Maps {
+        style_keys: [], style_vals: [], rel_keys: [], rel_vals: [],
+        num_keys: [], num_vals: [], style_num_keys: [], style_num_vals: [],
+    }
+    let styles = part_bytes(archive, "word/styles.xml")
+    if styles.len() > 0u64 { parse_styles(styles, mut m) }
+    let rels = part_bytes(archive, "word/_rels/document.xml.rels")
+    if rels.len() > 0u64 { parse_rels(rels, mut m) }
+    let numbering = part_bytes(archive, "word/numbering.xml")
+    if numbering.len() > 0u64 { parse_numbering(numbering, mut m) }
+    let doc = parse_document(document, m)
+    let core = part_bytes(archive, "docProps/core.xml")
+    if core.len() > 0u64 {
+        let recs = scan_each(core)
+        let field = ""
+        let i: u64 = 0u64
+        while i < recs.len() {
+            let rec = recs[i].clone()
+            if rec_kind(rec) == "S" {
+                field = rec_name(rec)
+            } else if rec_kind(rec) == "T" {
+                if field == "title" { doc.title = rec_rest(rec) }
+                if field == "creator" { doc.creator = rec_rest(rec) }
+                field = ""
+            }
+            i += 1u64
+        }
+    }
+    doc
+}
+
+pub fn para_text(p: Para) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < p.runs.len() {
+        out.push(p.runs[i].text.clone())
+        i += 1u64
+    }
+    out
+}
+
+// ---------- markdown ----------
+
+pub fn run_md(r: Run) -> str {
+    let text = r.text.clone()
+    if text.len() == 0u64 { return "" }
+    let out = text
+    if r.bold && r.italic {
+        out = "***${out}***"
+    } else if r.bold {
+        out = "**${out}**"
+    } else if r.italic {
+        out = "*${out}*"
+    }
+    if r.underline { out = "<u>${out}</u>" }
+    if r.link.len() > 0u64 { out = "[${out}](${r.link})" }
+    out
+}
+
+pub fn para_inline_md(p: Para) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < p.runs.len() {
+        out.push(run_md(p.runs[i]))
+        i += 1u64
+    }
+    out
+}
+
+pub fn to_markdown(doc: Doc) -> str {
+    let out = ""
+    let numbered: u64 = 0u64
+    let prev_list: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < doc.blocks.len() {
+        let block = doc.blocks[bi]
+        if block.kind == 1u64 {
+            if prev_list > 0u64 { out.push("\n") }
+            prev_list = 0u64
+            numbered = 0u64
+            let ri: u64 = 0u64
+            while ri < block.rows.len() {
+                out.push("|")
+                let ci: u64 = 0u64
+                while ci < block.rows[ri].len() {
+                    out.push(" ${block.rows[ri][ci].replace("|", "\\|")} |")
+                    ci += 1u64
+                }
+                out.push("\n")
+                if ri == 0u64 {
+                    out.push("|")
+                    ci = 0u64
+                    while ci < block.rows[ri].len() {
+                        out.push(" --- |")
+                        ci += 1u64
+                    }
+                    out.push("\n")
+                }
+                ri += 1u64
+            }
+            out.push("\n")
+        } else {
+            let p = block.para
+            let inline = para_inline_md(p)
+            if prev_list > 0u64 && p.list != prev_list { out.push("\n") }
+            prev_list = p.list
+            if p.style == "Heading1" {
+                out.push("# ${inline}\n\n")
+                numbered = 0u64
+            } else if p.style == "Heading2" {
+                out.push("## ${inline}\n\n")
+                numbered = 0u64
+            } else if p.style == "Heading3" {
+                out.push("### ${inline}\n\n")
+                numbered = 0u64
+            } else if p.list == 1u64 {
+                out.push("- ${inline}\n")
+                numbered = 0u64
+            } else if p.list == 2u64 {
+                numbered += 1u64
+                out.push("${numbered}. ${inline}\n")
+            } else {
+                numbered = 0u64
+                if inline.len() > 0u64 { out.push("${inline}\n\n") }
+            }
+        }
+        bi += 1u64
+    }
+    out
+}
+
+pub fn flush_run(mut runs: Vec<Run>, text: str, bold: bool, italic: bool, underline: bool) -> str {
+    if text.len() > 0u64 {
+        runs.push(Run { text: text.clone(), bold: bold, italic: italic, underline: underline, link: "" })
+    }
+    ""
+}
+
+pub fn parse_inline(s: str) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let bold = false
+    let italic = false
+    let underline = false
+    let cur = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i..s.len()].starts_with("**") && i + 2u64 <= s.len() {
+            cur = flush_run(mut runs, cur, bold, italic, underline)
+            bold = !bold
+            i += 2u64
+        } else if s.byte(i) == 42u8 {
+            cur = flush_run(mut runs, cur, bold, italic, underline)
+            italic = !italic
+            i += 1u64
+        } else if s[i..s.len()].starts_with("<u>") {
+            cur = flush_run(mut runs, cur, bold, italic, underline)
+            underline = true
+            i += 3u64
+        } else if s[i..s.len()].starts_with("</u>") {
+            cur = flush_run(mut runs, cur, bold, italic, underline)
+            underline = false
+            i += 4u64
+        } else if s.byte(i) == 91u8 {
+            // [text](url)
+            let close = try s.find_from("](", i)
+            let at = close.ok() ?? 0u64
+            let end = try s.find_from(")", at)
+            let at2 = end.ok() ?? 0u64
+            if close.is_ok() && end.is_ok() && at2 > at {
+                cur = flush_run(mut runs, cur, bold, italic, underline)
+                runs.push(Run {
+                    text: s[i + 1u64..at].clone(),
+                    bold: bold, italic: italic, underline: underline,
+                    link: s[at + 2u64..at2].clone(),
+                })
+                i = at2 + 1u64
+            } else {
+                cur.push("[")
+                i += 1u64
+            }
+        } else if s.byte(i) == 96u8 {
+            i += 1u64
+        } else {
+            // Copy one UTF-8 scalar: advance by its byte length.
+            let b = s.byte(i)
+            let width: u64 = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+            let stop = if i + width <= s.len() { i + width } else { s.len() }
+            cur.push(s[i..stop].clone())
+            i = stop
+        }
+    }
+    let _ = flush_run(mut runs, cur, bold, italic, underline)
+    runs
+}
+
+pub fn is_table_sep(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("|") { return false }
+    let i: u64 = 0u64
+    let dashes: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 45u8 { dashes += 1u64 }
+        if !(b == 124u8 || b == 45u8 || b == 58u8 || b == 32u8) { return false }
+        i += 1u64
+    }
+    dashes >= 3u64
+}
+
+pub fn split_row(line: str) -> Vec<str> {
+    let t = line.trim()
+    let inner = t
+    if inner.starts_with("|") { inner = inner[1..inner.len()].clone() }
+    if inner.ends_with("|") && inner.len() > 0u64 {
+        inner = inner[0..inner.len() - 1u64].clone()
+    }
+    let cells = inner.split("|")
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        out.push(cells[i].trim().replace("\\|", "|"))
+        i += 1u64
+    }
+    out
+}
+
+pub fn numbered_prefix(line: str) -> u64 {
+    // Returns prefix length for "12. " / "12) ", else 0.
+    let i: u64 = 0u64
+    while i < line.len() && line.byte(i) >= 48u8 && line.byte(i) <= 57u8 {
+        i += 1u64
+    }
+    if i == 0u64 || i + 1u64 >= line.len() { return 0u64 }
+    let sep = line.byte(i)
+    if (sep == 46u8 || sep == 41u8) && line.byte(i + 1u64) == 32u8 {
+        return i + 2u64
+    }
+    0u64
+}
+
+pub fn from_markdown(md: str) -> Doc {
+    let doc = Doc { blocks: [], title: "", creator: "" }
+    let lines = md.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let t = line.trim()
+        if t.len() == 0u64 {
+            i += 1u64
+        } else if t.starts_with("|") && i + 1u64 < lines.len() && is_table_sep(lines[i + 1]) {
+            let rows: Vec<Vec<str>> = []
+            rows.push(split_row(t))
+            i += 2u64
+            while i < lines.len() && lines[i].trim().starts_with("|") {
+                rows.push(split_row(lines[i]))
+                i += 1u64
+            }
+            doc.blocks.push(table_block(rows))
+        } else if t.starts_with("### ") {
+            let p = Para { style: "Heading3", list: 0u64, runs: parse_inline(t[4..t.len()].clone()) }
+            doc.blocks.push(para_block(p))
+            i += 1u64
+        } else if t.starts_with("## ") {
+            let p = Para { style: "Heading2", list: 0u64, runs: parse_inline(t[3..t.len()].clone()) }
+            doc.blocks.push(para_block(p))
+            i += 1u64
+        } else if t.starts_with("# ") {
+            let p = Para { style: "Heading1", list: 0u64, runs: parse_inline(t[2..t.len()].clone()) }
+            if doc.title.len() == 0u64 { doc.title = para_text(p) }
+            doc.blocks.push(para_block(p))
+            i += 1u64
+        } else if t.starts_with("- ") || t.starts_with("* ") {
+            let p = Para { style: "", list: 1u64, runs: parse_inline(t[2..t.len()].clone()) }
+            doc.blocks.push(para_block(p))
+            i += 1u64
+        } else if numbered_prefix(t) > 0u64 {
+            let at = numbered_prefix(t)
+            let p = Para { style: "", list: 2u64, runs: parse_inline(t[at..t.len()].clone()) }
+            doc.blocks.push(para_block(p))
+            i += 1u64
+        } else {
+            let p = Para { style: "", list: 0u64, runs: parse_inline(t) }
+            doc.blocks.push(para_block(p))
+            i += 1u64
+        }
+    }
+    doc
+}
+
+// ---------- writing ----------
+
+pub fn run_xml(r: Run, link_id: str) -> str {
+    let out = ""
+    if link_id.len() > 0u64 {
+        out.push("<w:hyperlink r:id=\"${esc_attr(link_id)}\">")
+    }
+    out.push("<w:r>")
+    if r.bold || r.italic || r.underline || link_id.len() > 0u64 {
+        out.push("<w:rPr>")
+        if link_id.len() > 0u64 { out.push("<w:rStyle w:val=\"Hyperlink\"/>") }
+        if r.bold { out.push("<w:b/>") }
+        if r.italic { out.push("<w:i/>") }
+        if r.underline { out.push("<w:u w:val=\"single\"/>") }
+        out.push("</w:rPr>")
+    }
+    out.push("<w:t xml:space=\"preserve\">${esc(r.text)}</w:t></w:r>")
+    if link_id.len() > 0u64 { out.push("</w:hyperlink>") }
+    out
+}
+
+pub fn para_xml(p: Para, link_keys: Vec<str>, link_vals: Vec<str>) -> str {
+    let out = "<w:p>"
+    if p.style.len() > 0u64 || p.list > 0u64 {
+        out.push("<w:pPr>")
+        if p.style.len() > 0u64 {
+            out.push("<w:pStyle w:val=\"${p.style}\"/>")
+        }
+        if p.list > 0u64 {
+            let num_id = if p.list == 2u64 { "2" } else { "1" }
+            out.push("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"${num_id}\"/></w:numPr>")
+        }
+        out.push("</w:pPr>")
+    }
+    let i: u64 = 0u64
+    while i < p.runs.len() {
+        let r = p.runs[i]
+        let id = if r.link.len() > 0u64 { lookup(link_keys, link_vals, r.link) } else { "" }
+        out.push(run_xml(r, id))
+        i += 1u64
+    }
+    out.push("</w:p>")
+    out
+}
+
+pub fn document_xml(doc: Doc, link_keys: Vec<str>, link_vals: Vec<str>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    out.push("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><w:body>")
+    let bi: u64 = 0u64
+    while bi < doc.blocks.len() {
+        let block = doc.blocks[bi]
+        if block.kind == 1u64 {
+            let cols: u64 = if block.rows.len() > 0u64 { block.rows[0].len() } else { 0u64 }
+            out.push("<w:tbl><w:tblPr><w:tblStyle w:val=\"TableGrid\"/><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr><w:tblGrid>")
+            let ci: u64 = 0u64
+            while ci < cols {
+                out.push("<w:gridCol w:w=\"2400\"/>")
+                ci += 1u64
+            }
+            out.push("</w:tblGrid>")
+            let ri: u64 = 0u64
+            while ri < block.rows.len() {
+                out.push("<w:tr>")
+                ci = 0u64
+                while ci < block.rows[ri].len() {
+                    let cell_para = Para {
+                        style: "", list: 0u64,
+                        runs: parse_inline(block.rows[ri][ci].clone()),
+                    }
+                    out.push("<w:tc><w:tcPr><w:tcW w:w=\"2400\" w:type=\"dxa\"/></w:tcPr>")
+                    out.push(para_xml(cell_para, link_keys, link_vals))
+                    out.push("</w:tc>")
+                    ci += 1u64
+                }
+                out.push("</w:tr>")
+                ri += 1u64
+            }
+            out.push("</w:tbl>")
+        } else {
+            out.push(para_xml(block.para, link_keys, link_vals))
+        }
+        bi += 1u64
+    }
+    out.push("<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr>")
+    out.push("</w:body></w:document>")
+    out
+}
+
+pub fn styles_xml() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    out.push("<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">")
+    out.push("<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:sz w:val=\"22\"/></w:rPr></w:rPrDefault></w:docDefaults>")
+    out.push("<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>")
+    out.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before=\"480\" w:after=\"120\"/><w:outlineLvl w:val=\"0\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"36\"/></w:rPr></w:style>")
+    out.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading2\"><w:name w:val=\"heading 2\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before=\"360\" w:after=\"120\"/><w:outlineLvl w:val=\"1\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"30\"/></w:rPr></w:style>")
+    out.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before=\"240\" w:after=\"120\"/><w:outlineLvl w:val=\"2\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"26\"/></w:rPr></w:style>")
+    out.push("<w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/><w:rPr><w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/></w:rPr></w:style>")
+    out.push("<w:style w:type=\"table\" w:styleId=\"TableGrid\"><w:name w:val=\"Table Grid\"/><w:tblPr><w:tblBorders>")
+    let sides: Vec<str> = []
+    sides.push("top"); sides.push("left"); sides.push("bottom")
+    sides.push("right"); sides.push("insideH"); sides.push("insideV")
+    let i: u64 = 0u64
+    while i < sides.len() {
+        out.push("<w:${sides[i]} w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+        i += 1u64
+    }
+    out.push("</w:tblBorders></w:tblPr></w:style>")
+    out.push("</w:styles>")
+    out
+}
+
+pub fn numbering_xml() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    out.push("<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">")
+    out.push("<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"•\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum>")
+    out.push("<w:abstractNum w:abstractNumId=\"1\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum>")
+    out.push("<w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num>")
+    out.push("<w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num>")
+    out.push("</w:numbering>")
+    out
+}
+
+pub fn collect_links(doc: Doc) -> Vec<str> {
+    let links: Vec<str> = []
+    let bi: u64 = 0u64
+    while bi < doc.blocks.len() {
+        let block = doc.blocks[bi]
+        if block.kind == 0u64 {
+            let i: u64 = 0u64
+            while i < block.para.runs.len() {
+                let link = block.para.runs[i].link.clone()
+                if link.len() > 0u64 && !links.contains(link) {
+                    links.push(link)
+                }
+                i += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    links
+}
+
+pub fn put_part(mut archive: zip.Archive, path: str, text: str) {
+    let bytes: [u8] = text
+    let r = try zip.Archive.put(mut archive, path, bytes, .Deflated)
+    let _ = r
+}
+
+pub fn write_docx(doc: Doc) -> Vec<u8> {
+    let links = collect_links(doc)
+    let link_keys: Vec<str> = []
+    let link_vals: Vec<str> = []
+    let i: u64 = 0u64
+    while i < links.len() {
+        link_keys.push(links[i].clone())
+        link_vals.push("rId${i + 10u64}")
+        i += 1u64
+    }
+    let archive = zip.Archive.new()
+    let ct = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/><Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/></Types>"
+    put_part(mut archive, "[Content_Types].xml", ct)
+    put_part(mut archive, "_rels/.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/></Relationships>")
+    put_part(mut archive, "word/document.xml", document_xml(doc, link_keys, link_vals))
+    put_part(mut archive, "word/styles.xml", styles_xml())
+    put_part(mut archive, "word/numbering.xml", numbering_xml())
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    rels.push("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")
+    rels.push("<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>")
+    i = 0u64
+    while i < links.len() {
+        rels.push("<Relationship Id=\"${link_vals[i]}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"${esc_attr(links[i])}\" TargetMode=\"External\"/>")
+        i += 1u64
+    }
+    rels.push("</Relationships>")
+    put_part(mut archive, "word/_rels/document.xml.rels", rels)
+    let title = if doc.title.len() > 0u64 { doc.title.clone() } else { "Untitled" }
+    put_part(mut archive, "docProps/core.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>${esc(title)}</dc:title><dc:creator>${esc(doc.creator)}</dc:creator></cp:coreProperties>")
+    put_part(mut archive, "docProps/app.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Application>docx.blood</Application></Properties>")
+    zip.Archive.to_bytes(archive)
+}
